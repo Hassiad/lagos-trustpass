@@ -12,12 +12,12 @@ permissions:
 
 # ── Shared settings, read by BOTH jobs ─────────────────────────────────────
 env:
-  ENVIRONMENT: ${{ github.ref == 'refs/heads/main' && 'dev' || github.ref == 'refs/heads/prod' && 'prod' || github.ref == 'refs/heads/production' && 'prod' || 'dev' }}
-  SECRET_NAME: ${{ (github.ref == 'refs/heads/prod' || github.ref == 'refs/heads/production') && 'LAGOS_TRUSTPASS_API_PROD' || 'LAGOS_TRUSTPASS_API_DEV' }}
-  APP_NAME: ${{ (github.ref == 'refs/heads/prod' || github.ref == 'refs/heads/production') && 'lagos-trustpass-api-prod' || 'lagos-trustpass-api-dev' }}
+  ENVIRONMENT: ${{ github.ref == 'refs/heads/main' && 'prod' || github.ref == 'refs/heads/prod' && 'prod' || github.ref == 'refs/heads/production' && 'prod' || 'prod' }}
+  SECRET_NAME: ${{ (github.ref == 'refs/heads/prod' || github.ref == 'refs/heads/production') && 'LAGOS_TRUSTPASS_API_PROD' || 'LAGOS_TRUSTPASS_API_PROD' }}
+  APP_NAME: ${{ (github.ref == 'refs/heads/prod' || github.ref == 'refs/heads/production') && 'lagos-trustpass-api-prod' || 'lagos-trustpass-api-prod' }}
   NODE_VERSION: "24.x"
   DOMAIN_NAME: ${{ vars.API_DOMAIN || 'trustpass-api.yourdomain.com' }}
-  APP_PORT: ${{ vars.APP_PORT || '4035' }}
+  APP_PORT: ${{ vars.APP_PORT || '5001' }}
   HEALTH_CHECK_PATH: "/api/health"
   BRANCH_NAME: ${{ github.ref_name }}
   RELEASE_NAME: ${{ github.sha }}_${{ github.run_id }}_${{ github.run_attempt }}
