@@ -3,7 +3,7 @@ name: Deploy Lagos TrustPass Backend API (Zero-Downtime VPS)
 on:
   push:
     branches:
-      # - main # Production
+      - main # Production
       - production # Production
       - prod # Production alias
 
