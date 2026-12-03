@@ -43,6 +43,11 @@ jobs:
         working-directory: backend
 
     steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Print Build Banner
         run: |
           echo "════════════════════════════════════════════════════════════"
@@ -56,11 +61,6 @@ jobs:
           echo "🔌 Target Port:       ${APP_PORT}"
           echo "🏥 Health Check Path: ${HEALTH_CHECK_PATH}"
           echo "════════════════════════════════════════════════════════════"
-
-      - name: Checkout Source Code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
 
       - name: Setup Node.js (with npm cache)
         uses: actions/setup-node@v4
