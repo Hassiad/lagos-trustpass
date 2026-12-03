@@ -781,7 +781,7 @@ jobs:
             (
               cd "${RELEASE_PATH}"
               npx prisma migrate deploy
-              npm run prisma:seed || true
+              npm run prisma:seed:prod
             )
             MIGRATION_APPLIED=true
             echo "✅ Database migrations completed successfully"
