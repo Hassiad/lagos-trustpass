@@ -3,7 +3,7 @@ name: Deploy Lagos TrustPass Backend API (Zero-Downtime VPS)
 on:
   push:
     branches:
-      - main # Production
+      # - main # development
       - production # Production
       - prod # Production alias
 
@@ -756,7 +756,8 @@ jobs:
           (
             cd "${RELEASE_PATH}"
             export HUSKY=0 NODE_ENV=production SKIP_BUILD=true NODE_OPTIONS="--max-old-space-size=4096"
-            timeout 300 nice -n 10 npm ci --omit=dev --prefer-offline
+            timeout 300 nice -n 10 npm ci --omit=dev --prefer-offline --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 \
+              || timeout 300 nice -n 10 npm ci --omit=dev --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000
             echo "✅ Production dependencies ready: $(du -sh node_modules | cut -f1)"
           )
 
