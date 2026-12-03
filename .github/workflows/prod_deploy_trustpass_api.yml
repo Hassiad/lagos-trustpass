@@ -1,0 +1,1048 @@
+name: Deploy Lagos TrustPass Backend API (Zero-Downtime VPS)
+
+on:
+  push:
+    branches:
+      # - main # Production
+      - production # Production
+      - prod # Production alias
+
+permissions:
+  contents: read
+
+# ── Shared settings, read by BOTH jobs ─────────────────────────────────────
+env:
+  ENVIRONMENT: ${{ github.ref == 'refs/heads/main' && 'dev' || github.ref == 'refs/heads/prod' && 'prod' || github.ref == 'refs/heads/production' && 'prod' || 'dev' }}
+  SECRET_NAME: ${{ (github.ref == 'refs/heads/prod' || github.ref == 'refs/heads/production') && 'LAGOS_TRUSTPASS_API_PROD' || 'LAGOS_TRUSTPASS_API_DEV' }}
+  APP_NAME: ${{ (github.ref == 'refs/heads/prod' || github.ref == 'refs/heads/production') && 'lagos-trustpass-api-prod' || 'lagos-trustpass-api-dev' }}
+  NODE_VERSION: "24.x"
+  DOMAIN_NAME: ${{ vars.API_DOMAIN || 'trustpass-api.yourdomain.com' }}
+  APP_PORT: ${{ vars.APP_PORT || '4035' }}
+  HEALTH_CHECK_PATH: "/api/health"
+  BRANCH_NAME: ${{ github.ref_name }}
+  RELEASE_NAME: ${{ github.sha }}_${{ github.run_id }}_${{ github.run_attempt }}
+
+# Prevent concurrent deployments to the same branch from racing each other.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+# ════════════════════════════════════════════════════════════════════════════
+# JOBS DEFINITION
+# ════════════════════════════════════════════════════════════════════════════
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # JOB 1: CLOUD BUILD (Runs on GitHub-Hosted ubuntu-latest)
+  # ──────────────────────────────────────────────────────────────────────────
+  build:
+    name: 🏗️ Build Application in GitHub Cloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Print Build Banner
+        run: |
+          echo "════════════════════════════════════════════════════════════"
+          echo "☁️  GitHub Cloud Build Pipeline (Backend)"
+          echo "════════════════════════════════════════════════════════════"
+          echo "🌿 Branch:            ${BRANCH_NAME}"
+          echo "🏷️  Environment:       ${ENVIRONMENT}"
+          echo "📦 App Name:          ${APP_NAME}"
+          echo "⚡ Node Version:      ${NODE_VERSION}"
+          echo "🌐 Target Domain:     ${DOMAIN_NAME}"
+          echo "🔌 Target Port:       ${APP_PORT}"
+          echo "🏥 Health Check Path: ${HEALTH_CHECK_PATH}"
+          echo "════════════════════════════════════════════════════════════"
+
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js (with npm cache)
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install Dependencies
+        env:
+          HUSKY: 0
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          echo "📦 Installing build dependencies with npm..."
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          echo "✅ Dependencies installed successfully"
+
+      # The .env is only used locally on the build runner (e.g. for prisma generate).
+      # It is NOT packaged into the artifact: the deploy job sends it straight to the server.
+      - name: Create Build Environment Configuration
+        shell: bash
+        env:
+          ENV_FILE_CONTENT: ${{ secrets[env.SECRET_NAME] }}
+        run: |
+          set -euo pipefail
+          echo "🔐 Injecting environment configuration for ${ENVIRONMENT}..."
+          printf '%s\n' "$ENV_FILE_CONTENT" > .env
+          if [ "${ENVIRONMENT}" = "prod" ] || [ "${ENVIRONMENT}" = "production" ]; then
+            echo "NODE_ENV=production" >> .env
+          else
+            echo "NODE_ENV=development" >> .env
+          fi
+          echo "PORT=${APP_PORT}" >> .env
+
+          if [ -s .env ]; then
+            echo "✅ .env file created successfully ($(wc -c < .env) bytes, $(grep -c '=' .env) variables)"
+          else
+            echo "❌ .env file is empty or missing"
+            exit 1
+          fi
+
+      - name: Generate Prisma Client
+        run: |
+          if [ -f "prisma/schema.prisma" ] || grep -q '"prisma"' package.json 2>/dev/null; then
+            echo "💎 Prisma schema detected — generating Prisma client..."
+            npx prisma generate
+            echo "✅ Prisma client generated successfully"
+          else
+            echo "ℹ️  Prisma not detected"
+          fi
+
+      - name: Build NestJS Application
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          set -euo pipefail
+          if [ "${ENVIRONMENT}" = "prod" ] || [ "${ENVIRONMENT}" = "production" ]; then
+            export NODE_ENV=production
+          else
+            export NODE_ENV=development
+          fi
+          echo "🏗️  Compiling NestJS backend in GitHub Cloud..."
+          echo "⏱️  Start time: $(date '+%Y-%m-%d %H:%M:%S')"
+          npm test && npm run build
+          echo "✅ Build completed successfully"
+          echo "⏱️  End time: $(date '+%Y-%m-%d %H:%M:%S')"
+
+          if [ -d "dist" ]; then
+            echo "📦 Build size: $(du -sh dist | cut -f1)"
+            ls -la dist/
+          else
+            echo "❌ Build failed — dist directory not found"
+            exit 1
+          fi
+
+      - name: Compress Release Artifact
+        run: |
+          set -euo pipefail
+          echo "📦 Packaging backend release artifacts (no secrets included)..."
+
+          PACKAGE_ITEMS=(dist package.json package-lock.json)
+          for optional_item in prisma nest-cli.json tsconfig.json; do
+            if [ -e "${optional_item}" ]; then
+              PACKAGE_ITEMS+=("${optional_item}")
+            fi
+          done
+
+          echo "   Including: ${PACKAGE_ITEMS[*]}"
+          tar -czf backend-release-bundle.tar.gz \
+            --exclude='node_modules/.cache' \
+            "${PACKAGE_ITEMS[@]}"
+
+          echo "✅ Release bundle created: $(du -sh backend-release-bundle.tar.gz | cut -f1)"
+
+      - name: Upload Build Artifact to GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-release-bundle
+          path: backend/backend-release-bundle.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # JOB 2: ZERO-DOWNTIME DEPLOYMENT (GitHub-hosted runner -> SSH -> server)
+  # ──────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: 🚀 Zero-Downtime Deploy to Production Server (SSH)
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      PM2_INSTANCES: "1"
+      RELEASES_TO_KEEP: "5"
+      HEALTH_CHECK_ATTEMPTS: "10"
+      HEALTH_CHECK_INTERVAL_SECONDS: "3"
+      STABILITY_WAIT_SECONDS: "5"
+
+    steps:
+      - name: Print Deployment Banner
+        run: |
+          echo "════════════════════════════════════════════════════════════"
+          echo "🚀 SSH Deployment Execution (Backend)"
+          echo "════════════════════════════════════════════════════════════"
+          echo "🌿 Branch:            ${BRANCH_NAME}"
+          echo "🏷️  Environment:       ${ENVIRONMENT}"
+          echo "📦 App Name:          ${APP_NAME}"
+          echo "⚡ Node Version:      ${NODE_VERSION}"
+          echo "🌐 Domain:            ${DOMAIN_NAME}"
+          echo "🔌 Port:              ${APP_PORT}"
+          echo "🏥 Health Check Path: ${HEALTH_CHECK_PATH}"
+          echo "🧩 PM2 Instances:     ${PM2_INSTANCES}"
+          echo "🗂️  Releases Kept:     ${RELEASES_TO_KEEP}"
+          echo "🏷️  Release:           ${RELEASE_NAME}"
+          echo "════════════════════════════════════════════════════════════"
+
+      - name: Validate Workflow Variables
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ENVIRONMENT SECRET_NAME APP_NAME NODE_VERSION DOMAIN_NAME APP_PORT HEALTH_CHECK_PATH RELEASE_NAME BRANCH_NAME; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Workflow variable ${name} is empty"
+              missing=1
+            fi
+          done
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+          echo "✅ All workflow variables are set"
+
+      - name: Download Build Artifact from GitHub
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-release-bundle
+          path: ./
+
+      - name: Configure SSH Client
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USERNAME: ${{ secrets.SSH_USERNAME }}
+          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+        run: |
+          set -euo pipefail
+
+          : "${SSH_PRIVATE_KEY:?SSH_PRIVATE_KEY secret is missing}"
+          : "${SSH_KNOWN_HOSTS:?SSH_KNOWN_HOSTS secret is missing}"
+          : "${SSH_HOST:?SSH_HOST secret is missing}"
+          : "${SSH_USERNAME:?SSH_USERNAME secret is missing}"
+
+          install -m 700 -d "$HOME/.ssh"
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+          {
+            echo "Host deploy-target"
+            echo "  HostName ${SSH_HOST}"
+            echo "  User ${SSH_USERNAME}"
+            echo "  Port ${SSH_PORT}"
+            echo "  IdentityFile ${HOME}/.ssh/deploy_key"
+            echo "  IdentitiesOnly yes"
+            echo "  BatchMode yes"
+            echo "  RequestTTY no"
+            echo "  StrictHostKeyChecking yes"
+            echo "  UserKnownHostsFile ${HOME}/.ssh/known_hosts"
+            echo "  ServerAliveInterval 15"
+            echo "  ServerAliveCountMax 8"
+            echo "  ConnectTimeout 20"
+          } > "$HOME/.ssh/config"
+          chmod 600 "$HOME/.ssh/config"
+
+          echo "🔑 Verifying SSH connectivity..."
+          ssh deploy-target 'echo "✅ Connected as $(whoami) on $(hostname)"'
+
+      - name: Prepare Deployment Payload
+        env:
+          ENV_FILE_CONTENT: ${{ secrets[env.SECRET_NAME] }}
+        run: |
+          set -euo pipefail
+
+          # ── 1. Production .env (sent directly to the server, never stored as an artifact) ──
+          umask 077
+          printf '%s\n' "$ENV_FILE_CONTENT" > release.env
+          if [ "${ENVIRONMENT}" = "prod" ] || [ "${ENVIRONMENT}" = "production" ]; then
+            echo "NODE_ENV=production" >> release.env
+          else
+            echo "NODE_ENV=development" >> release.env
+          fi
+          echo "PORT=${APP_PORT}" >> release.env
+
+          if [ -s release.env ]; then
+            echo "✅ release.env prepared ($(wc -c < release.env) bytes, $(grep -c '=' release.env) variables)"
+          else
+            echo "❌ release.env is empty or missing"
+            exit 1
+          fi
+
+          # ── 2. Is Prisma part of this release? (read from the bundle itself) ──
+          BUNDLE_LIST="$(tar -tzf backend-release-bundle.tar.gz)"
+          if grep -q '^prisma/' <<< "${BUNDLE_LIST}"; then
+            PRISMA_PRESENT=true
+          else
+            PRISMA_PRESENT=false
+          fi
+          echo "💎 Prisma present in bundle: ${PRISMA_PRESENT}"
+
+          # ── 3. Non-secret deployment variables for the remote script ──
+          BUNDLE_SHA256="$(sha256sum backend-release-bundle.tar.gz | cut -d' ' -f1)"
+          : > deploy.vars
+          for name in ENVIRONMENT APP_NAME NODE_VERSION DOMAIN_NAME APP_PORT \
+                      HEALTH_CHECK_PATH RELEASE_NAME PRISMA_PRESENT BRANCH_NAME PM2_INSTANCES \
+                      RELEASES_TO_KEEP HEALTH_CHECK_ATTEMPTS HEALTH_CHECK_INTERVAL_SECONDS \
+                      STABILITY_WAIT_SECONDS; do
+            printf 'export %s=%q\n' "$name" "${!name}" >> deploy.vars
+          done
+          printf 'export BUNDLE_SHA256=%q\n' "$BUNDLE_SHA256" >> deploy.vars
+
+          echo "✅ deploy.vars prepared (bundle sha256: ${BUNDLE_SHA256})"
+
+      - name: Write Remote Deploy Script
+        run: |
+          cat > remote-deploy.sh << 'REMOTE_SCRIPT'
+          #!/usr/bin/env bash
+          # ════════════════════════════════════════════════════════════════
+          # Executed ON THE SERVER by the GitHub Actions deploy job over SSH.
+          # Expects, in the same directory: deploy.vars, release.env,
+          # backend-release-bundle.tar.gz
+          # ════════════════════════════════════════════════════════════════
+          set -Eeuo pipefail
+
+          # A dropped SSH connection must never kill a deployment half-way
+          # (for example after the symlink swap but before the PM2 reload).
+          trap '' HUP PIPE
+
+          STAGING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          # shellcheck disable=SC1091
+          source "${STAGING_DIR}/deploy.vars"
+
+          # ── Validate inputs ─────────────────────────────────────────────
+          for required in ENVIRONMENT APP_NAME NODE_VERSION DOMAIN_NAME APP_PORT \
+                          HEALTH_CHECK_PATH RELEASE_NAME PRISMA_PRESENT BRANCH_NAME PM2_INSTANCES \
+                          RELEASES_TO_KEEP HEALTH_CHECK_ATTEMPTS HEALTH_CHECK_INTERVAL_SECONDS \
+                          STABILITY_WAIT_SECONDS BUNDLE_SHA256; do
+            if [ -z "${!required:-}" ]; then
+              echo "❌ Missing required deployment variable: ${required}" >&2
+              exit 1
+            fi
+          done
+
+          [[ "${APP_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "❌ Invalid APP_NAME: ${APP_NAME}" >&2; exit 1; }
+          [[ "${RELEASE_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "❌ Invalid RELEASE_NAME: ${RELEASE_NAME}" >&2; exit 1; }
+          [[ "${APP_PORT}" =~ ^[0-9]+$ ]] || { echo "❌ Invalid APP_PORT: ${APP_PORT}" >&2; exit 1; }
+          [[ "${PRISMA_PRESENT}" =~ ^(true|false)$ ]] || { echo "❌ Invalid PRISMA_PRESENT: ${PRISMA_PRESENT}" >&2; exit 1; }
+          [[ "${PM2_INSTANCES}" =~ ^[1-9][0-9]*$ ]] || { echo "❌ Invalid PM2_INSTANCES: ${PM2_INSTANCES}" >&2; exit 1; }
+          [[ "${RELEASES_TO_KEEP}" =~ ^[1-9][0-9]*$ ]] || { echo "❌ Invalid RELEASES_TO_KEEP: ${RELEASES_TO_KEEP}" >&2; exit 1; }
+          [[ "${HEALTH_CHECK_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]] || { echo "❌ Invalid HEALTH_CHECK_ATTEMPTS: ${HEALTH_CHECK_ATTEMPTS}" >&2; exit 1; }
+          [[ "${HEALTH_CHECK_INTERVAL_SECONDS}" =~ ^[0-9]+$ ]] || { echo "❌ Invalid HEALTH_CHECK_INTERVAL_SECONDS: ${HEALTH_CHECK_INTERVAL_SECONDS}" >&2; exit 1; }
+          [[ "${STABILITY_WAIT_SECONDS}" =~ ^[0-9]+$ ]] || { echo "❌ Invalid STABILITY_WAIT_SECONDS: ${STABILITY_WAIT_SECONDS}" >&2; exit 1; }
+
+          # ── Toolchain (non-interactive SSH sessions do not read ~/.bashrc) ──
+          export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+          if [ -s "${NVM_DIR}/nvm.sh" ]; then
+            set +eu
+            # shellcheck disable=SC1091
+            . "${NVM_DIR}/nvm.sh" > /dev/null 2>&1 || true
+            set -eu
+          fi
+                    export PATH="${HOME}/.local/bin:/usr/local/bin:${PATH}"
+
+          # Optional per-server overrides (extra PATH entries, fnm/volta setup, ...)
+          if [ -f "${HOME}/.deploy-env" ]; then
+            set +eu
+            # shellcheck disable=SC1091
+            . "${HOME}/.deploy-env"
+            set -eu
+          fi
+
+          # ── Paths ───────────────────────────────────────────────────────
+          DEPLOY_ROOT="${HOME}/deployments/${APP_NAME}"
+          RELEASES_DIR="${DEPLOY_ROOT}/releases"
+          SHARED_DIR="${DEPLOY_ROOT}/shared"
+          CURRENT_LINK="${DEPLOY_ROOT}/current"
+          LOCK_FILE="${DEPLOY_ROOT}/.deploy.lock"
+          LOGS_DIR="${HOME}/logs/${APP_NAME}"
+          RELEASE_PATH="${RELEASES_DIR}/${RELEASE_NAME}"
+          BUNDLE_NAME="backend-release-bundle.tar.gz"
+          BUNDLE="${STAGING_DIR}/${BUNDLE_NAME}"
+          DEPLOY_LOG="${LOGS_DIR}/deploy-${RELEASE_NAME}.log"
+          MIN_FREE_DISK_MB=1024
+
+          mkdir -p "${RELEASES_DIR}" "${SHARED_DIR}" "${LOGS_DIR}" "${DEPLOY_ROOT}/incoming"
+          touch "${LOCK_FILE}"
+
+          # Mirror all output into a log file on the server. tee ignores broken
+          # pipes (SIGPIPE is ignored above), so the deployment keeps logging even
+          # if the SSH connection drops.
+          exec > >(tee --output-error=warn-nopipe -a "${DEPLOY_LOG}") 2>&1
+
+          # ── State ───────────────────────────────────────────────────────
+          SWAP_PERFORMED=false
+          MIGRATION_APPLIED=false
+          PREV_RELEASE_PATH=""
+          SMOKE_PID=""
+          MAIN_ENTRY=""
+          SCRIPT_START_EPOCH="$(date +%s)"
+          NODE_ENV_VALUE="development"
+          if [ "${ENVIRONMENT}" = "prod" ] || [ "${ENVIRONMENT}" = "production" ]; then
+            NODE_ENV_VALUE="production"
+          fi
+
+          # ── Helpers ─────────────────────────────────────────────────────
+          banner() {
+            echo "════════════════════════════════════════════════════════════"
+            echo "$1"
+            echo "════════════════════════════════════════════════════════════"
+          }
+
+          # Run pm2 without leaking the deployment lock (fd 200) into the PM2 daemon.
+          pm2x() {
+            command pm2 "$@" 200>&-
+          }
+
+          # Query PM2 state for this app:  has | cwd | online
+          pm2_query() {
+            pm2x jlist 2> /dev/null | tail -n 1 | PM2_QUERY="$1" node -e '
+              let raw = "";
+              process.stdin.on("data", (chunk) => { raw += chunk; });
+              process.stdin.on("end", () => {
+                let list = [];
+                try { list = JSON.parse(raw); } catch (err) { process.exitCode = 2; return; }
+                const mine = list.filter((p) => p && p.name === process.env.APP_NAME);
+                const mode = process.env.PM2_QUERY;
+                if (mode === "has") {
+                  process.exitCode = mine.length > 0 ? 0 : 1;
+                  return;
+                }
+                if (mode === "cwd") {
+                  console.log(mine.length > 0 && mine[0].pm2_env ? (mine[0].pm2_env.pm_cwd || "") : "");
+                  process.exitCode = 0;
+                  return;
+                }
+                if (mode === "online") {
+                  const expected = parseInt(process.env.PM2_INSTANCES, 10);
+                  const allOnline = mine.length > 0 && mine.every((p) => p.pm2_env && p.pm2_env.status === "online");
+                  process.exitCode = (mine.length === expected && allOnline) ? 0 : 1;
+                  return;
+                }
+                process.exitCode = 3;
+              });
+            '
+          }
+
+          port_in_use() {
+            local port="$1"
+            if command -v ss > /dev/null 2>&1; then
+              [ -n "$(ss -H -ltn "sport = :${port}" 2> /dev/null)" ]
+            else
+              (exec 3<> "/dev/tcp/127.0.0.1/${port}") 2> /dev/null
+            fi
+          }
+
+          pick_free_port() {
+            local candidate attempt
+            for attempt in $(seq 1 50); do
+              candidate="$(shuf -i 20000-40000 -n 1)"
+              if ! port_in_use "${candidate}"; then
+                echo "${candidate}"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          health_ok() {
+            curl -f -s --max-time 10 -o /dev/null "http://localhost:${APP_PORT}${HEALTH_CHECK_PATH}"
+          }
+
+          wait_healthy() {
+            local attempts="$1" interval="$2" n=1
+            while [ "${n}" -le "${attempts}" ]; do
+              if health_ok; then
+                echo "✅ Health check passed on attempt ${n} (port ${APP_PORT})"
+                return 0
+              fi
+              echo "⚠️  Attempt ${n}/${attempts} failed, retrying in ${interval}s..."
+              sleep "${interval}"
+              n=$((n + 1))
+            done
+            return 1
+          }
+
+          # Prints the compiled entry point of a release directory.
+          detect_entry() {
+            if [ -f "$1/dist/src/main.js" ]; then
+              echo "dist/src/main.js"
+            elif [ -f "$1/dist/main.js" ]; then
+              echo "dist/main.js"
+            else
+              return 1
+            fi
+          }
+
+          # Set KEY=VALUE in the release .env (replace every existing KEY= line, or append one).
+          patch_env_var() {
+            local key="$1" value="$2" file="${RELEASE_PATH}/.env"
+            if grep -q "^${key}=" "${file}"; then
+              sed -i "s/^${key}=.*/${key}=${value}/" "${file}"
+            else
+              echo "${key}=${value}" >> "${file}"
+            fi
+          }
+
+          # Stops the smoke-test process and restores the real .env if it was patched.
+          smoke_cleanup() {
+            if [ -n "${SMOKE_PID:-}" ]; then
+              kill -TERM -- "-${SMOKE_PID}" 2> /dev/null || kill -TERM "${SMOKE_PID}" 2> /dev/null || true
+              local i
+              for i in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "${SMOKE_PID}" 2> /dev/null || break
+                sleep 0.5
+              done
+              if kill -0 "${SMOKE_PID}" 2> /dev/null; then
+                kill -KILL -- "-${SMOKE_PID}" 2> /dev/null || kill -KILL "${SMOKE_PID}" 2> /dev/null || true
+              fi
+              wait "${SMOKE_PID}" 2> /dev/null || true
+              SMOKE_PID=""
+            fi
+            if [ -f "${RELEASE_PATH}/.env.smoke-backup" ]; then
+              mv -f "${RELEASE_PATH}/.env.smoke-backup" "${RELEASE_PATH}/.env"
+            fi
+          }
+
+          # Start (first deployment) or reload (existing process) from the shared PM2 config.
+          pm2_apply() {
+            export APP_CWD="${CURRENT_LINK}"
+            export NODE_ENV_VALUE LOGS_DIR APP_NAME APP_PORT PM2_INSTANCES MAIN_ENTRY
+            if pm2_query has; then
+              pm2x reload "${SHARED_DIR}/pm2.config.js" --update-env
+            else
+              pm2x start "${SHARED_DIR}/pm2.config.js"
+            fi
+          }
+
+          run_smoke_test() {
+            local smoke_port
+            smoke_port="$(pick_free_port)" || { echo "❌ Could not find a free port for the smoke test"; return 1; }
+            local smoke_log="${STAGING_DIR}/smoke-test.log"
+            echo "🧪 Smoke-testing pre-built backend on disposable port ${smoke_port}..."
+
+            # The app may read its port from the .env file itself, so patch a copy-backed .env
+            # (restored by smoke_cleanup) in addition to the environment variables below.
+            cp "${RELEASE_PATH}/.env" "${RELEASE_PATH}/.env.smoke-backup"
+            patch_env_var PORT "${smoke_port}"
+            patch_env_var PORT_PROD "${smoke_port}"
+
+            (
+              cd "${RELEASE_PATH}"
+              exec env NODE_ENV=production PORT="${smoke_port}" PORT_PROD="${smoke_port}" \
+                setsid node "${MAIN_ENTRY}"
+            ) > "${smoke_log}" 2>&1 < /dev/null 200>&- &
+            SMOKE_PID=$!
+
+            local ok=false port_bug=false attempt
+            for attempt in $(seq 1 10); do
+              if curl -f -s --max-time 5 -o /dev/null "http://localhost:${smoke_port}${HEALTH_CHECK_PATH}"; then
+                echo "✅ Smoke test passed on attempt ${attempt}"
+                ok=true
+                break
+              fi
+              if grep -q "EADDRINUSE" "${smoke_log}" 2> /dev/null && grep -q "port: ${APP_PORT}" "${smoke_log}" 2> /dev/null; then
+                port_bug=true
+                break
+              fi
+              if ! kill -0 "${SMOKE_PID}" 2> /dev/null; then
+                echo "❌ Smoke test process exited before becoming healthy"
+                break
+              fi
+              echo "⏳ Smoke test attempt ${attempt}/10 not ready yet, retrying..."
+              sleep 3
+            done
+
+            if [ "${port_bug}" = "true" ]; then
+              echo "❌ SMOKE TEST FAILED — the app tried to bind the LIVE production port (${APP_PORT})"
+              echo "── Smoke test process logs ──"
+              cat "${smoke_log}" || true
+              smoke_cleanup
+              return 1
+            fi
+
+            if [ "${ok}" != "true" ]; then
+              echo "❌ Smoke test FAILED — pre-built release did not come up healthy"
+              echo "── Smoke test process logs ──"
+              cat "${smoke_log}" || true
+              smoke_cleanup
+              return 1
+            fi
+
+            smoke_cleanup
+            echo "🧹 Smoke test complete — disposable instance shut down"
+          }
+
+          rollback() {
+            set +e
+            banner "⏪ AUTO-ROLLBACK TRIGGERED"
+            echo "Reverting current -> ${PREV_RELEASE_PATH}"
+
+            if [ "${MIGRATION_APPLIED}" = "true" ]; then
+              echo "⚠️  NOTE: a database migration was applied during this run."
+              echo "   This rollback restores the previous CODE only — it does"
+              echo "   NOT revert the schema change."
+            fi
+
+            if [ ! -d "${PREV_RELEASE_PATH}" ]; then
+              echo "🚨 CRITICAL: previous release directory is missing — cannot roll back automatically"
+              return 1
+            fi
+
+            ln -sfn "${PREV_RELEASE_PATH}" "${DEPLOY_ROOT}/current.tmp"
+            mv -T "${DEPLOY_ROOT}/current.tmp" "${CURRENT_LINK}"
+
+            # Use the previous release's own entry point.
+            MAIN_ENTRY="$(detect_entry "${PREV_RELEASE_PATH}")" || MAIN_ENTRY="dist/src/main.js"
+
+            pm2_apply
+            pm2x save --force
+
+            sleep 5
+            if wait_healthy 5 3 && pm2_query online; then
+              echo "✅ Rollback successful — app restored to previous release and is healthy"
+            else
+              echo "🚨 CRITICAL: rollback reload also failed health check — manual intervention required"
+              pm2x logs "${APP_NAME}" --lines 80 --nostream
+            fi
+            echo "════════════════════════════════════════════════════════════"
+          }
+
+          on_exit() {
+            local rc=$?
+            trap - EXIT ERR
+            set +e
+            smoke_cleanup
+
+            if [ "${rc}" -ne 0 ]; then
+              echo ""
+              banner "❌ DEPLOYMENT FAILED (exit code ${rc})"
+              echo "Environment:      ${ENVIRONMENT}"
+              echo "Application:      ${APP_NAME}"
+              echo "Branch:           ${BRANCH_NAME}"
+              echo "Release:          ${RELEASE_NAME}"
+              echo "Swap performed?:  ${SWAP_PERFORMED}"
+              echo "Migration ran?:   ${MIGRATION_APPLIED}"
+              echo "Memory: $(free -h | awk '/^Mem:/ {print $3 "/" $2}')"
+              echo "Disk:   $(df -h "${HOME}" | awk 'NR==2 {print $3 "/" $2 " (" $5 ")"}')"
+              echo "Server log: ${DEPLOY_LOG}"
+
+              if [ "${SWAP_PERFORMED}" = "true" ] && [ -n "${PREV_RELEASE_PATH}" ]; then
+                rollback
+              elif [ "${SWAP_PERFORMED}" = "true" ]; then
+                echo "🚨 First deployment failed after the swap — there is no previous release to roll back to."
+                pm2x logs "${APP_NAME}" --lines 50 --nostream 2> /dev/null
+              else
+                banner "ℹ️  Deployment failed BEFORE the production swap. The running application was never touched and is still serving traffic on its existing release."
+                case "${RELEASE_PATH}" in
+                  "${RELEASES_DIR}/"?*)
+                    if [ -d "${RELEASE_PATH}" ] && [ "$(readlink -f "${CURRENT_LINK}" 2> /dev/null)" != "$(readlink -f "${RELEASE_PATH}")" ]; then
+                      echo "🗑️  Removing incomplete release: ${RELEASE_PATH}"
+                      rm -rf -- "${RELEASE_PATH}"
+                    fi
+                    ;;
+                esac
+              fi
+            fi
+
+            # Always remove staged files (they include the runtime .env)
+            case "${STAGING_DIR}" in
+              "${DEPLOY_ROOT}/incoming/"*) rm -rf -- "${STAGING_DIR}" ;;
+            esac
+            exit "${rc}"
+          }
+          trap on_exit EXIT
+          trap 'echo "❌ Error (exit $?) at line ${LINENO}: ${BASH_COMMAND}"' ERR
+
+          # ── Serialise deployments of this app on this server ─────────────
+          exec 200> "${LOCK_FILE}"
+          if ! flock -w 120 200; then
+            echo "❌ Another deployment of ${APP_NAME} is still running (lock not acquired within 120s)"
+            exit 1
+          fi
+
+          # ════════════════════════════════════════════════════════════════
+          # 1. Preflight: tools, runtime, disk
+          # ════════════════════════════════════════════════════════════════
+          banner "🔍 Preflight checks"
+          for tool in node npm curl tar flock sha256sum setsid shuf find sort; do
+            if ! command -v "${tool}" > /dev/null 2>&1; then
+              echo "❌ Required tool not found on the server PATH: ${tool}"
+              echo "   PATH=${PATH}"
+              echo "   Add its directory to ~/.deploy-env (for example: export PATH=\"/path/to/bin:\$PATH\")"
+              exit 1
+            fi
+          done
+
+          NODE_MAJOR_WANTED="${NODE_VERSION%%.*}"
+          NODE_MAJOR_HAVE="$(node --version | sed 's/^v//; s/\..*//')"
+          echo "⚡ Node version: $(node --version) (build used ${NODE_VERSION})"
+          echo "📍 npm version: $(npm --version)"
+          if [ "${NODE_MAJOR_HAVE}" != "${NODE_MAJOR_WANTED}" ]; then
+            echo "⚠️  Server Node major (${NODE_MAJOR_HAVE}) differs from the build Node major (${NODE_MAJOR_WANTED})"
+          fi
+
+          FREE_MB="$(df -Pm "${HOME}" | awk 'NR==2 {print $4}')"
+          echo "💾 Free disk space: ${FREE_MB} MB"
+          if [ "${FREE_MB}" -lt "${MIN_FREE_DISK_MB}" ]; then
+            echo "❌ Not enough free disk space (need at least ${MIN_FREE_DISK_MB} MB)"
+            exit 1
+          fi
+
+          # Housekeeping: stale staging directories and old deploy logs
+          find "${DEPLOY_ROOT}/incoming" -mindepth 1 -maxdepth 1 -type d -mtime +1 ! -path "${STAGING_DIR}" -exec rm -rf -- {} + 2> /dev/null || true
+          find "${LOGS_DIR}" -maxdepth 1 -type f -name 'deploy-*.log' -mtime +30 -delete 2> /dev/null || true
+
+          # ════════════════════════════════════════════════════════════════
+          echo "✅ npm runtime verified"
+
+          # ════════════════════════════════════════════════════════════════
+          # 3. Verify + unpack artifact into the release directory
+          # ════════════════════════════════════════════════════════════════
+          banner "📥 Extracting release bundle into ${RELEASE_PATH}"
+          if [ ! -f "${BUNDLE}" ] || [ ! -f "${STAGING_DIR}/release.env" ]; then
+            echo "❌ Staged payload is incomplete (bundle or release.env missing)"
+            exit 1
+          fi
+
+          (
+            cd "${STAGING_DIR}"
+            echo "${BUNDLE_SHA256}  ${BUNDLE_NAME}" | sha256sum -c -
+          )
+
+          mkdir -p "${RELEASE_PATH}"
+          tar -xzf "${BUNDLE}" -C "${RELEASE_PATH}"
+          mv -f "${STAGING_DIR}/release.env" "${RELEASE_PATH}/.env"
+          chmod 600 "${RELEASE_PATH}/.env"
+          rm -f "${BUNDLE}"
+
+          for required_file in package.json package-lock.json .env; do
+            if [ ! -s "${RELEASE_PATH}/${required_file}" ]; then
+              echo "❌ Release is missing a required file: ${required_file}"
+              exit 1
+            fi
+          done
+
+          MAIN_ENTRY="$(detect_entry "${RELEASE_PATH}")" || {
+            echo "❌ Compiled entry point not found (looked for dist/src/main.js and dist/main.js)"
+            exit 1
+          }
+          echo "📍 Entry point: ${MAIN_ENTRY}"
+          echo "✅ Extraction complete: $(du -sh "${RELEASE_PATH}" | cut -f1)"
+
+          # ════════════════════════════════════════════════════════════════
+          # 4. Install production dependencies
+          # ════════════════════════════════════════════════════════════════
+          banner "📦 Installing production runtime dependencies"
+          (
+            cd "${RELEASE_PATH}"
+            export HUSKY=0 NODE_ENV=production SKIP_BUILD=true NODE_OPTIONS="--max-old-space-size=4096"
+            timeout 300 nice -n 10 npm ci --omit=dev --prefer-offline
+            echo "✅ Production dependencies ready: $(du -sh node_modules | cut -f1)"
+          )
+
+          # ════════════════════════════════════════════════════════════════
+          # 5. Generate the Prisma client for this server
+          # ════════════════════════════════════════════════════════════════
+          if [ "${PRISMA_PRESENT}" = "true" ]; then
+            banner "💎 Generating Prisma client"
+            (
+              cd "${RELEASE_PATH}"
+              npx prisma generate
+            )
+            echo "✅ Prisma client generated"
+          fi
+
+          # ════════════════════════════════════════════════════════════════
+          # 6. Database migration (production only)
+          # ════════════════════════════════════════════════════════════════
+          if [ "${PRISMA_PRESENT}" = "true" ] && { [ "${ENVIRONMENT}" = "prod" ] || [ "${ENVIRONMENT}" = "production" ]; }; then
+            banner "💎 Running database migrations for production"
+            (
+              cd "${RELEASE_PATH}"
+              npx prisma migrate deploy
+              npm run prisma:seed || true
+            )
+            MIGRATION_APPLIED=true
+            echo "✅ Database migrations completed successfully"
+          else
+            echo "ℹ️  Skipping database migration (Prisma absent or non-production environment)"
+          fi
+
+          # ════════════════════════════════════════════════════════════════
+          # 7. Setup PM2 and check the port is not held by a foreign process
+          # ════════════════════════════════════════════════════════════════
+          if ! command -v pm2 > /dev/null 2>&1; then
+            echo "📦 Installing PM2 globally with npm..."
+            npm install -g pm2
+          fi
+          echo "✅ PM2 version: $(pm2x --version | tail -n 1)"
+
+          if pm2_query has; then
+            echo "ℹ️  PM2 already manages '${APP_NAME}' — port ${APP_PORT} is expected to be in use by it."
+          elif port_in_use "${APP_PORT}"; then
+            echo "❌ Port ${APP_PORT} is already in use by a process that PM2 does not manage as '${APP_NAME}'."
+            echo "   Starting now would fail with EADDRINUSE while the health check passed against the OTHER process."
+            echo "   Stop that process (or give this environment its own port) and re-run the deployment."
+            ss -ltnp "sport = :${APP_PORT}" 2> /dev/null || true
+            exit 1
+          else
+            echo "✅ Port ${APP_PORT} is free"
+          fi
+
+          # ════════════════════════════════════════════════════════════════
+          # 8. Pre-publish smoke test on a disposable port
+          # ════════════════════════════════════════════════════════════════
+          banner "🧪 Pre-publish smoke test"
+          run_smoke_test
+
+          # ════════════════════════════════════════════════════════════════
+          # 9. Capture previous release (rollback safety net)
+          # ════════════════════════════════════════════════════════════════
+          if [ -L "${CURRENT_LINK}" ]; then
+            PREV_RELEASE_PATH="$(readlink -f "${CURRENT_LINK}")"
+            echo "ℹ️  Previous release captured for rollback: ${PREV_RELEASE_PATH}"
+          else
+            PREV_RELEASE_PATH=""
+            echo "ℹ️  No previous release found — this is the first deployment"
+          fi
+
+          # ════════════════════════════════════════════════════════════════
+          # 10. Write PM2 ecosystem config
+          # ════════════════════════════════════════════════════════════════
+          cat > "${SHARED_DIR}/pm2.config.js" << 'EOF'
+          const instances = parseInt(process.env.PM2_INSTANCES, 10) || 1;
+
+          module.exports = {
+            apps: [{
+              name: process.env.APP_NAME,
+              script: process.env.MAIN_ENTRY || 'dist/src/main.js',
+              cwd: process.env.APP_CWD,
+              interpreter: 'node',
+              instances: instances,
+              exec_mode: instances === 1 ? 'fork' : 'cluster',
+              autorestart: true,
+              watch: false,
+              max_memory_restart: '1G',
+              min_uptime: '10s',
+              max_restarts: 10,
+              restart_delay: 4000,
+              wait_ready: false,
+              listen_timeout: 10000,
+              kill_timeout: 5000,
+              node_args: '--max-old-space-size=1024',
+              env: {
+                NODE_ENV: process.env.NODE_ENV_VALUE,
+                PORT: process.env.APP_PORT
+              },
+              error_file: process.env.LOGS_DIR + '/error.log',
+              out_file: process.env.LOGS_DIR + '/out.log',
+              log_file: process.env.LOGS_DIR + '/combined.log',
+              time: true,
+              log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+              merge_logs: true
+            }]
+          };
+          EOF
+          echo "✅ PM2 ecosystem config written to ${SHARED_DIR}/pm2.config.js"
+
+          # ════════════════════════════════════════════════════════════════
+          # 11. Atomic symlink swap
+          # ════════════════════════════════════════════════════════════════
+          ln -sfn "${RELEASE_PATH}" "${DEPLOY_ROOT}/current.tmp"
+          mv -T "${DEPLOY_ROOT}/current.tmp" "${CURRENT_LINK}"
+          SWAP_PERFORMED=true
+          echo "✅ Atomic swap complete: current -> ${RELEASE_PATH}"
+
+          # ════════════════════════════════════════════════════════════════
+          # 12. Detect & migrate legacy PM2 process
+          # ════════════════════════════════════════════════════════════════
+          if pm2_query has; then
+            EXISTING_CWD="$(pm2_query cwd || true)"
+            echo "🔍 Existing process cwd:   ${EXISTING_CWD:-<unknown>}"
+            echo "🔍 Expected (symlink) cwd: ${CURRENT_LINK}"
+
+            if [ "${EXISTING_CWD}" != "${CURRENT_LINK}" ]; then
+              banner "⚠️  LEGACY DEPLOYMENT DETECTED — retiring legacy process so this deploy starts against the release symlink"
+              pm2x delete "${APP_NAME}" || true
+              pm2x save --force || true
+            else
+              echo "✅ Existing process already runs from the release symlink — no migration needed."
+            fi
+          else
+            echo "ℹ️  No existing PM2 process named '${APP_NAME}' — nothing to migrate."
+          fi
+
+          # ════════════════════════════════════════════════════════════════
+          # 13. Reload via PM2
+          # ════════════════════════════════════════════════════════════════
+          echo "🚀 Rolling out release for: ${APP_NAME}"
+          if pm2_query has; then
+            echo "🔄 Existing process found — reloading"
+          else
+            echo "🆕 No existing process — starting fresh (first deployment)"
+          fi
+          pm2_apply
+          pm2x save --force
+          banner "PM2 process list"
+          pm2x list
+
+          # ════════════════════════════════════════════════════════════════
+          # 14. Post-deploy health check + stability confirmation
+          #     (any failure here triggers the auto-rollback via the EXIT trap)
+          # ════════════════════════════════════════════════════════════════
+          echo "🏥 Performing post-deploy health checks..."
+          sleep 5
+
+          if ! wait_healthy "${HEALTH_CHECK_ATTEMPTS}" "${HEALTH_CHECK_INTERVAL_SECONDS}"; then
+            echo "❌ Post-deploy health check FAILED after ${HEALTH_CHECK_ATTEMPTS} attempts"
+            pm2x logs "${APP_NAME}" --lines 50 --nostream || true
+            exit 1
+          fi
+
+          echo "⏱️  Confirming stability for ${STABILITY_WAIT_SECONDS}s..."
+          sleep "${STABILITY_WAIT_SECONDS}"
+          if ! pm2_query online; then
+            echo "❌ Stability check FAILED — not all ${PM2_INSTANCES} PM2 instances are online"
+            pm2x list || true
+            pm2x logs "${APP_NAME}" --lines 50 --nostream || true
+            exit 1
+          fi
+          if ! health_ok; then
+            echo "❌ Stability check FAILED — the application stopped responding after the initial health check"
+            pm2x logs "${APP_NAME}" --lines 50 --nostream || true
+            exit 1
+          fi
+          echo "✅ Release is healthy and stable"
+
+          # ════════════════════════════════════════════════════════════════
+          # 15. Cleanup old releases (never removes the active or previous release)
+          # ════════════════════════════════════════════════════════════════
+          echo "🧹 Pruning old releases (keeping last ${RELEASES_TO_KEEP})..."
+          CURRENT_TARGET="$(readlink -f "${CURRENT_LINK}")"
+          PREV_TARGET=""
+          if [ -n "${PREV_RELEASE_PATH}" ]; then
+            PREV_TARGET="$(readlink -f "${PREV_RELEASE_PATH}" 2> /dev/null || true)"
+          fi
+
+          mapfile -t OLD_RELEASES < <(
+            find "${RELEASES_DIR}" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
+              | sort -rn \
+              | awk -v keep="${RELEASES_TO_KEEP}" 'NR > keep' \
+              | cut -d' ' -f2-
+          )
+
+          for old_release in "${OLD_RELEASES[@]}"; do
+            resolved="$(readlink -f "${old_release}")"
+            if [ "${resolved}" = "${CURRENT_TARGET}" ] || [ "${resolved}" = "${PREV_TARGET}" ]; then
+              continue
+            fi
+            case "${old_release}" in
+              "${RELEASES_DIR}/"*)
+                echo "   🗑️  Removing old release: $(basename "${old_release}")"
+                rm -rf -- "${old_release}"
+                ;;
+            esac
+          done
+          echo "✅ Cleanup complete. Remaining releases: $(find "${RELEASES_DIR}" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+
+          # ════════════════════════════════════════════════════════════════
+          # 16. Summary
+          # ════════════════════════════════════════════════════════════════
+          ELAPSED=$(( $(date +%s) - SCRIPT_START_EPOCH ))
+          echo ""
+          banner "🎉 ZERO-DOWNTIME DEPLOYMENT SUCCESSFUL"
+          echo "📋 Configuration:"
+          echo "   Environment:      ${ENVIRONMENT}"
+          echo "   Application:      ${APP_NAME}"
+          echo "   Domain:           ${DOMAIN_NAME}"
+          echo "   Port:             ${APP_PORT}"
+          echo "   PM2 Instances:    ${PM2_INSTANCES}"
+          echo "   Release:          ${RELEASE_NAME}"
+          echo "   current ->        $(readlink -f "${CURRENT_LINK}")"
+          echo "   Migration ran?:   ${MIGRATION_APPLIED}"
+          echo "   Duration:         ${ELAPSED}s"
+          echo "   Server log:       ${DEPLOY_LOG}"
+          echo ""
+          echo "🔗 Access URLs:"
+          echo "   Direct:           http://$(hostname -I | awk '{print $1}'):${APP_PORT}"
+          echo "   Domain:           https://${DOMAIN_NAME}"
+          echo ""
+          echo "📝 Useful Commands:"
+          echo "   pm2 logs ${APP_NAME}"
+          echo "   pm2 monit"
+          echo "   ls -la ${RELEASES_DIR}          # view all releases"
+          echo "   readlink -f ${CURRENT_LINK}     # see active release"
+          echo "════════════════════════════════════════════════════════════"
+          REMOTE_SCRIPT
+
+          chmod +x remote-deploy.sh
+          bash -n remote-deploy.sh
+          echo "✅ remote-deploy.sh written and syntax-checked ($(wc -l < remote-deploy.sh) lines)"
+
+      - name: Upload Payload to Server
+        run: |
+          set -euo pipefail
+          REMOTE_STAGING="deployments/${APP_NAME}/incoming/${RELEASE_NAME}"
+          echo "REMOTE_STAGING=${REMOTE_STAGING}" >> "$GITHUB_ENV"
+
+          echo "📤 Uploading payload to ~/${REMOTE_STAGING} ..."
+          ssh deploy-target "umask 077 && mkdir -p '${REMOTE_STAGING}'"
+          scp -q backend-release-bundle.tar.gz release.env deploy.vars remote-deploy.sh \
+            "deploy-target:${REMOTE_STAGING}/"
+          echo "✅ Payload uploaded"
+
+      - name: Execute Remote Deployment
+        run: |
+          set -euo pipefail
+          ssh deploy-target "bash '${REMOTE_STAGING}/remote-deploy.sh'"
+
+      - name: Cleanup Remote Staging
+        if: always() && env.REMOTE_STAGING != ''
+        run: |
+          # The remote script removes its own staging directory; this covers the case
+          # where the upload succeeded but the script never started (the dir holds the .env).
+          if [ -f "$HOME/.ssh/config" ]; then
+            ssh deploy-target "rm -rf -- '${REMOTE_STAGING}'" || true
+          fi
+
+      - name: Publish Deployment Summary
+        if: always()
+        run: |
+          {
+            echo "## Deployment ${{ job.status }}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Environment | ${ENVIRONMENT} |"
+            echo "| Application | ${APP_NAME} |"
+            echo "| Domain | ${DOMAIN_NAME} |"
+            echo "| Branch | ${BRANCH_NAME} |"
+            echo "| Release | ${RELEASE_NAME} |"
+            echo ""
+            echo "Server-side log: \`~/logs/${APP_NAME}/deploy-${RELEASE_NAME}.log\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH Credentials from Runner
+        if: always()
+        run: |
+          rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/config" release.env deploy.vars remote-deploy.sh

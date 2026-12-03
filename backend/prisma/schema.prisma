@@ -1,0 +1,106 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ApplicationStatus {
+  SUBMITTED
+  UNDER_REVIEW
+  APPROVED
+  COMPLETED
+  REJECTED
+}
+
+enum StaffRole {
+  ADMIN
+  REVIEWER
+}
+
+model StaffUser {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  fullName     String
+  department   String
+  role         StaffRole @default(REVIEWER)
+  passwordHash String
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([email])
+  @@index([isActive])
+}
+
+model Programme {
+  id             String               @id @default(cuid())
+  code           String               @unique
+  name           String
+  category       String
+  agency         String
+  description    String
+  isActive       Boolean              @default(true)
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  applications   ServiceApplication[]
+
+  @@index([isActive])
+}
+
+model ServiceApplication {
+  id                 String            @id @default(cuid())
+  referenceNumber    String            @unique
+  lagId              String
+  firstName          String
+  lastName           String
+  verificationStatus Boolean
+  programmeId        String
+  programme          Programme         @relation(fields: [programmeId], references: [id], onDelete: Restrict)
+  status             ApplicationStatus @default(SUBMITTED)
+  notes              String?
+  reviewNotes        String?
+  reviewedBy         String?
+  reviewedAt         DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  @@index([lagId, programmeId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model BatchAuditRun {
+  id             String   @id @default(cuid())
+  batchCode      String   @unique
+  title          String
+  programmeCode  String?
+  requestedCount Int
+  foundCount     Int
+  notFoundCount  Int
+  invalidCount   Int
+  latencyMs      Int
+  resultsJson    Json
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id              String   @id @default(cuid())
+  action          String
+  actor           String   @default("SYSTEM")
+  lagId           String?
+  referenceNumber String?
+  statusCode      Int?
+  latencyMs       Int?
+  details         Json?
+  createdAt       DateTime @default(now())
+
+  @@index([action])
+  @@index([lagId])
+  @@index([createdAt])
+}
